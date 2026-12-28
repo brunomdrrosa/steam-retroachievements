@@ -720,6 +720,64 @@
     doc.head.append(s);
   };
 
+  // ---------------------------------------------------------------- achievement translations
+  // RetroAchievements writes achievements in English only. With a language picked in the settings, the app has them translated and
+  // keeps the translations. The page never waits: it draws the English, then again with the translations as they arrive.
+  const TRANSLATION_KEY = "sra-translation";
+  const LANGUAGES = [["", "English (original)"], ["pt-BR", "Português (Brasil)"], ["es", "Español"]];
+  const WORDS = {
+    "": { missable: "Missable", point: "point", points: "points" },
+    "pt-BR": { missable: "Perdível", point: "ponto", points: "pontos" },
+    es: { missable: "Perdible", point: "punto", points: "puntos" },
+  };
+  const translation = { language: "", email: "", ...stored(TRANSLATION_KEY) };
+  if (!WORDS[translation.language]) translation.language = "";
+  const words = () => WORDS[translation.language];
+  let translated = new Map(), asked = new Map();  // English text → its translation; → when it may be asked for again
+  let localizedPanels = new WeakMap();  // the app's panel → its translated copy, the same one each time: feedSteam tells panels apart by identity
+  let translationsLimited = false;      // today's free translations ran out
+  const fed = new Map();                // appid → the panel feedSteam last got, still in English
+  const inLanguage = (text) => translated.get(text) ?? text;
+  const localizeRow = (r) => ({ ...r, title: inLanguage(r.title), description: inLanguage(r.description) });
+  const localizePanel = (p) => {
+    if (!localizedPanels.has(p)) localizedPanels.set(p, { ...p, achievements: (p.achievements ?? []).map(localizeRow), subsets: p.subsets?.map(localizePanel) });
+    return localizedPanels.get(p);
+  };
+  const localized = (p) => {
+    if (!p || !translation.language) return p;
+    requestTranslations(p);
+    return localizePanel(p);
+  };
+  const requestTranslations = safe(async (p) => {
+    if (!translation.language) return;
+    const now = Date.now(), into = translated, { language, email } = translation;
+    const texts = [...new Set(setsOf(p).flatMap((sp) => sp.achievements ?? []).flatMap((r) => [r.title, r.description]))]
+      .filter((t) => t && !into.has(t) && !(asked.get(t) > now));
+    texts.forEach((t) => asked.set(t, now + 3600000));  // one that fails, or is over the limit, is tried again in an hour
+    for (let i = 0; i < texts.length; i += 40) {
+      const r = await call("translate", { texts: texts.slice(i, i + 40), language, email }, 180000);
+      if (into !== translated) return;  // another language was picked meanwhile
+      const got = Object.entries(r.texts);
+      got.forEach(([text, t]) => into.set(text, t));
+      translationsLimited = r.limited;
+      if (got.length) applyTranslations();
+      if (r.limited) return;
+    }
+  });
+  const applyTranslations = () => {
+    localizedPanels = new WeakMap();
+    for (const [appid, p] of [...fed]) if (appid !== current?.appid) feedSteam(appid, p);
+    if (current?.payload) render(current.payload);
+  };
+  const setTranslation = (change) => {
+    Object.assign(translation, change);
+    localStorage.setItem(TRANSLATION_KEY, JSON.stringify(translation));
+    translated = new Map();
+    asked = new Map();
+    translationsLimited = false;
+    applyTranslations();
+  };
+
   // ---------------------------------------------------------------- panel (built from Steam's own classes: docs/steam-internals.md Q13)
   let current = null;        // { appid, shortcut, payload, nodes }
   let hoverCard = null;
@@ -745,9 +803,9 @@
   // RetroAchievements counts hardcore and softcore unlocks apart: each unlock says which, and hardcore icons get RA's gold frame.
   const mode = (r) => r?.unlocked && r.hardcore !== undefined ? (r.hardcore ? "Hardcore" : "Softcore") : null;
   const hc = (r) => r?.unlocked && r.hardcore ? " sra-hc" : "";
-  const missableTag = (doc, r) => r?.missable && el(doc, "span", { class: "sra-missable" }, "Missable");
+  const missableTag = (doc, r) => r?.missable && el(doc, "span", { class: "sra-missable" }, words().missable);
   // Icon rows have no room for the word: a mark on the icon, and the hover card or focused card says it.
-  const missableMark = (doc, r) => r?.missable && el(doc, "span", { class: "sra-missable-mark", role: "img", "aria-label": "Missable" }, "!");
+  const missableMark = (doc, r) => r?.missable && el(doc, "span", { class: "sra-missable-mark", role: "img", "aria-label": words().missable }, "!");
   const achievementURL = (r) => `https://retroachievements.org/achievement/${r.id}`;
   // Big Picture (and the Deck's Game Mode) gets Steam's own browser: a desktop browser opened by the app wouldn't show there.
   const openRA = safe((url) => current?.bpm ? SteamClient.URL.ExecuteSteamURL(`steam://openurl/${url}`) : call("openURL", { url }));
@@ -973,8 +1031,9 @@
   const render = (payload) => {
     const doc = steamUI.doc();
     if (!doc || !current) return;
-    current.payload = payload;
+    current.payload = payload;  // in English: a new language starts from it
     feedSteam(current.appid, payload);
+    payload = localized(payload);
     if (payload.game) { ensureLeaderboards(payload); ensureCommunity(payload); }
     const refocus = current.bpm && current.tab === bpmTab(doc) ? [...doc.querySelectorAll("[data-sra-panel] .sra-item")].indexOf(doc.activeElement) : -1;
     const focusKey = doc.activeElement?.sraKey ?? doc.activeElement?.sraURL;  // what it shows: entries that arrive later move its place
@@ -1973,6 +2032,23 @@
         input.checked = activity[part];
         return el(doc, "label", { class: "sra-line sra-toggle" }, el(doc, "div", { class: "sra-row-main" }, title, el(doc, "div", { class: "sra-muted" }, detail)), state, input);
       }));
+      const language = el(doc, "select", { class: "sra-input", onchange: () => { setTranslation({ language: language.value }); showLanguage(); } },
+        LANGUAGES.map(([value, name]) => el(doc, "option", { value }, name)));
+      language.value = translation.language;
+      const email = el(doc, "input", { class: "sra-input", type: "email", placeholder: "Optional", autocomplete: "off", spellcheck: "false", onchange: () => {
+        if (!email.checkValidity()) return email.reportValidity();
+        setTranslation({ email: email.value.trim() });
+        showLanguage();
+      } });
+      email.value = translation.email;
+      const emailField = el(doc, "div", {}, el(doc, "label", {}, "Email for MyMemory", email),
+        el(doc, "div", { class: "sra-muted" }, "MyMemory translates about one game a day for free, and about ten if you give it an email address. It's sent to MyMemory with each request. What's left stays in English until the next day."));
+      const limit = el(doc, "div", { class: "sra-notice" }, "Today's free translations are used up. The rest of the achievements stay in English for now.");
+      const showLanguage = () => { emailField.hidden = !translation.language; limit.hidden = !translation.language || !translationsLimited; };
+      showLanguage();
+      kids.push(head(doc, "Translation"), el(doc, "label", {}, "Achievement language", language),
+        el(doc, "div", { class: "sra-muted" }, "Machine translations of achievement names and descriptions. Their English text is sent to MyMemory (mymemory.translated.net), and each translation is saved on this computer."),
+        emailField, limit);
       const emulatorError = el(doc, "div", { class: "sra-error" });
       const locate = async (e) => {
         emulatorError.textContent = "";
@@ -2038,7 +2114,7 @@
       const uninstall = el(doc, "div", { class: "sra-actions" });
       const ask = () => uninstall.replaceChildren(
         el(doc, "span", { class: "sra-muted" }, "This turns off Steam's debug switch and deletes your saved sign-in and cached data. On a Mac it also moves the app to the Trash; elsewhere, delete the program's folder afterwards. Games it added stay in your library. Restart Steam when it's done."),
-        el(doc, "button", { class: "sra-btn sra-danger", onclick: async () => { await call("uninstall"); indexedDB.deleteDatabase(LIBRARY_EDITS_DB); window.__sra.dispose(); } }, "Uninstall"),
+        el(doc, "button", { class: "sra-btn sra-danger", onclick: async () => { await call("uninstall"); indexedDB.deleteDatabase(LIBRARY_EDITS_DB); localStorage.removeItem(TRANSLATION_KEY); window.__sra.dispose(); } }, "Uninstall"),
         el(doc, "button", { class: "sra-link", onclick: () => reset() }, "Cancel"));
       const reset = () => uninstall.replaceChildren(el(doc, "button", { class: "sra-btn", onclick: ask }, "Uninstall…"));
       reset();
@@ -2561,7 +2637,7 @@
   // A matched game's achievements go into Steam's own stores too, so Steam draws them like a Steam game's: its achievements
   // page, the overlay's Achievements button and window, the play bar's count (docs/steam-internals.md Q16, Q20).
   const steamAchievements = new Map();  // appid → details.achievements (the main set): what the overlay and Game Mode menus check
-  const describe = (r) => `${r.missable ? "Missable: " : ""}${r.description} (${r.points} ${r.points === 1 ? "point" : "points"})`;
+  const describe = (r) => `${r.missable ? `${words().missable}: ` : ""}${r.description} (${r.points} ${r.points === 1 ? words().point : words().points})`;
   const toRows = (sp) => sp?.state !== "matched" ? [] : sp.achievements.map((r) => ({ strID: String(r.id), strName: r.title, strDescription: describe(r),
     bAchieved: r.unlocked, rtUnlocked: r.unlockedAt ?? 0, strImage: r.badgeURL + (r.unlocked && r.hardcore ? "#hardcore" : ""), bHidden: false,
     flMinProgress: 0, flCurrentProgress: 0, flMaxProgress: 0, flAchieved: r.rarity ?? 0 }));
@@ -2628,9 +2704,11 @@
     def.buttonVisible.sraOriginal = visible;
     toolbarButton = { def, visible };
   };
-  const feedSteam = (appid, p) => {
+  const feedSteam = (appid, panel) => {
     const store = steamUI.achievementStore();
-    if (!store || p?.state === "error") return;  // a failed fetch keeps what Steam already shows
+    if (!store || panel?.state === "error") return;  // a failed fetch keeps what Steam already shows
+    panel ? fed.set(appid, panel) : fed.delete(appid);
+    const p = localized(panel);
     const steamid = window.App?.m_CurrentUser?.strSteamID, main = steamid ? toRows(p) : [];  // the queries are kept per Steam account
     if ((!main.length && !steamAchievements.has(appid)) || seeded.get(appid)?.payload === p) return;
     const achieved = main.filter((r) => r.bAchieved), unachieved = main.filter((r) => !r.bAchieved);
@@ -3293,13 +3371,14 @@
           const panel = await call("getPanel", { shortcut }, 180000);
           s.matched = panel?.state === "matched";
           if (!s.matched) continue;
+          requestTranslations(panel);  // ready by the time something is unlocked
           s.gameIds = lbGameIds(panel);
           s.icon = panel.game.iconURL;
           s.rarity = new Map(setsOf(panel).flatMap((sp) => sp.achievements ?? []).map((r) => [String(r.id), r.rarity]));
         }
         for (const u of await call("unlocks", { since: s.since })) {
           const key = `${u.id}:${u.date}`;
-          if (!toasted.has(key)) { toasted.add(key); toast(appid, { ...u, rarity: s.rarity.get(String(u.id)) }); }
+          if (!toasted.has(key)) { toasted.add(key); toast(appid, { ...localizeRow(u), rarity: s.rarity.get(String(u.id)) }); }
         }
         // A score sent to a leaderboard since the game started: Steam's toast with the board, the score and the rank. RA is asked every 30 s.
         if (Date.now() >= (s.nextBest ?? 0)) {

@@ -75,14 +75,16 @@ public final class BridgeHandler: BridgeHandling {
     /// The ROM folders the user added, as a JSON array of paths (older versions saved one plain path).
     let folderFile: URL?
     let artwork: SteamGridDB
+    let translator: Translator
     let logFile: URL?
     let home: String
 
     public init(services: @escaping @Sendable () async -> Services?, actions: BridgeActions, push: @escaping @Sendable (String) async -> Void,
                 installed: @escaping @Sendable () -> Installed = { .detect() }, hasher: any Fingerprinting = RomHasher(), folderFile: URL? = nil,
-                artwork: SteamGridDB = SteamGridDB(), logFile: URL? = nil, home: String = FileManager.default.homeDirectoryForCurrentUser.path) {
+                artwork: SteamGridDB = SteamGridDB(), translator: Translator? = nil, logFile: URL? = nil, home: String = FileManager.default.homeDirectoryForCurrentUser.path) {
         self.services = services; self.actions = actions; self.push = push; self.installed = installed; self.hasher = hasher
         self.folderFile = folderFile; self.artwork = artwork; self.logFile = logFile; self.home = home
+        self.translator = translator ?? Translator(cache: Self.cache(beside: folderFile))
         for (e, path) in savedEmulators() { EmulatorLaunch.remember(e, at: path) }
     }
 
@@ -177,6 +179,7 @@ public final class BridgeHandler: BridgeHandling {
         /// The shortcut that already starts this ROM.
         var existing: ShortcutInfo?
     }
+    struct TranslateParams: Decodable { var texts: [String]; var language: String; var email: String? }
     struct ArtworkURLsParams: Decodable { var gameId: Int; var title: String }
 
     public func handle(method: String, params: Data) async throws -> Data {
@@ -277,6 +280,9 @@ public final class BridgeHandler: BridgeHandling {
                 Unlock(id: $0.achievementId, title: $0.title, description: $0.description,
                        image: "\(PanelBuilder.media)/Badge/\($0.badgeName).png", date: Int($0.date.timeIntervalSince1970))
             })
+        case "translate":
+            let p = try d.decode(TranslateParams.self, from: params)
+            return try encode(await translator.translate(Array(p.texts.prefix(100)), to: p.language, email: p.email))
         case "leaderboards":
             let p = try d.decode(LeaderboardsParams.self, from: params)
             guard let s = await services() else { return try encode([LeaderboardSet]()) }
@@ -362,7 +368,10 @@ public final class BridgeHandler: BridgeHandling {
         ArtworkResult(images: images, iconPath: icon.flatMap { saveIcon($0, appid: appid) }, icon: icon?.base64EncodedString())
     }
 
-    private var cache: DiskCache? { folderFile.map { DiskCache(directory: $0.deletingLastPathComponent().appendingPathComponent("cache")) } }
+    private var cache: DiskCache? { Self.cache(beside: folderFile) }
+    private static func cache(beside file: URL?) -> DiskCache? {
+        file.map { DiskCache(directory: $0.deletingLastPathComponent().appendingPathComponent("cache")) }
+    }
 
     /// Remembered per title once found: a list of games asks for the same ones every time it opens.
     private func artworkMatch(_ p: ArtworkMatchParams) async throws -> ArtworkMatch {
